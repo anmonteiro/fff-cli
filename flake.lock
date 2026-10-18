@@ -24,11 +24,11 @@
         "zig-overlay": "zig-overlay"
       },
       "locked": {
-        "lastModified": 1787406730,
-        "narHash": "sha256-ZOfjd0vbo2gmYaD+tPbtns6i6sHSFyNjbv9Jqwr7Yds=",
+        "lastModified": 1792260149,
+        "narHash": "sha256-7zVGMsgSpYdhao3PGaKEorM387xRUgQS8D1miGFT2Jk=",
         "owner": "dmtrKovalenko",
         "repo": "fff.nvim",
-        "rev": "28fce4145a3aa6ee7ab72de010539a498365aa45",
+        "rev": "51649e10e1ee5502f5c110679ef3102748c18c77",
         "type": "github"
       },
       "original": {
@@ -92,11 +92,11 @@
         "nixpkgs": "nixpkgs_3"
       },
       "locked": {
-        "lastModified": 1787271588,
-        "narHash": "sha256-7xuCVrgpZvdyayh3T08gz2i2B28VGdCf5MgZyGpbqcA=",
+        "lastModified": 1792359399,
+        "narHash": "sha256-9YVeEd+NkCrh/GrMTeXtb/RlvYHkd5jK0v/O3L15pHE=",
         "owner": "nix-ocaml",
         "repo": "nix-overlays",
-        "rev": "9a4b499d990201fa8b7d643d72d82c437114629a",
+        "rev": "02a3e740e65ba6d9e509111d1d3871bf017fa5f6",
         "type": "github"
       },
       "original": {
@@ -107,17 +107,17 @@
     },
     "nixpkgs_3": {
       "locked": {
-        "lastModified": 1787234702,
-        "narHash": "sha256-kvsnFCG4T5dmUj7BMcmpuPZjZNSjOZfhXUdjiBQG2xk=",
+        "lastModified": 1792291545,
+        "narHash": "sha256-LW33+dSrpSw4Xpz3cDKqNARm84z0+bRNsv+7m6exF84=",
         "owner": "NixOS",
         "repo": "nixpkgs",
-        "rev": "5cca3a89405eb65d2adb43754c2af8dac7b6f2e1",
+        "rev": "713b2077af0de16b3a02fc1760d233cf55e7dc4e",
         "type": "github"
       },
       "original": {
         "owner": "NixOS",
         "repo": "nixpkgs",
-        "rev": "5cca3a89405eb65d2adb43754c2af8dac7b6f2e1",
+        "rev": "713b2077af0de16b3a02fc1760d233cf55e7dc4e",
         "type": "github"
       }
     },

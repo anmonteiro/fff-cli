@@ -640,15 +640,11 @@ pub fn grep_cli_search(options: &GrepCliOptions) -> Result<GrepCliResult> {
             max_file_size: options.max_file_size,
             max_matches_per_file: options.max_matches_per_file,
             smart_case: options.smart_case,
-            file_offset: 0,
             page_limit: options.page_limit,
             mode,
-            time_budget_ms: 0,
             before_context: options.before_context,
             after_context: options.after_context,
-            classify_definitions: false,
-            trim_whitespace: false,
-            abort_signal: None,
+            ..Default::default()
         },
     );
 
