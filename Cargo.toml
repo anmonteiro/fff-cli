@@ -19,5 +19,7 @@ fff = { package = "fff-search", git = "https://github.com/dmtrKovalenko/fff.nvim
 fff-query-parser = { git = "https://github.com/dmtrKovalenko/fff.nvim", package = "fff-query-parser", branch = "main" }
 git2 = "0.21.0"
 neo_frizbee = { version = "0.10.2", features = ["match_end_col"] }
+# fff-notify-debouncer-full 0.9.4 requires the pre-9.0.0 watcher API.
+notify = "=9.0.0-rc.8"
 sha1 = "0.11"
 tempfile = "3.23"

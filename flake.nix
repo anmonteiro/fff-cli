@@ -87,11 +87,17 @@
 
             nativeBuildInputs = with pkgs; [
               pkg-config
-              zig_0_16
+              zig_0_17
               llvmPackages.libclang
             ];
 
-            buildInputs = with pkgs; [ openssl ] ++ pkgs.lib.optionals pkgs.stdenv.isDarwin [ libiconv ];
+            buildInputs =
+              with pkgs;
+              [
+                libgit2
+                openssl
+              ]
+              ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isDarwin [ libiconv ];
 
             LIBCLANG_PATH = "${pkgs.llvmPackages.libclang.lib}/lib";
             preBuild = ''
@@ -122,11 +128,11 @@
               rustc
               rustfmt
               clippy
-              zig_0_16
+              zig_0_17
               pkg-config
               openssl
             ]
-            ++ pkgs.lib.optionals pkgs.stdenv.isDarwin [
+            ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isDarwin [
               pkgs.libiconv
             ];
 
