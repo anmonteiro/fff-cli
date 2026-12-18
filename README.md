@@ -78,6 +78,19 @@ fff files
 fff files --base-path ~/projects/melange
 ```
 
+The picker starts a fresh scan on every launch. While it runs, a saved index
+can show provisional matches marked `cached, refreshing…`. Results update
+automatically when the scan completes and as the file watcher reports changes.
+If you press Enter on a cached match, the picker waits for the same path to
+appear in the fresh results. If the path disappears, the picker stays open.
+
+Snapshots contain file paths and metadata and live in the system cache
+directory under `fff-shell-widget`. Deleting a snapshot just makes the
+next launch start with an empty list. Confirmed selections update file
+ranking and associate nonempty file queries with the selected path.
+Grep reads the current files directly and skips the directory scan when you
+specify a file.
+
 ### History picker
 
 ```sh

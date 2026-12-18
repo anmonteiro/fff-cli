@@ -82,6 +82,7 @@ struct App {
     query_cursor: usize,
     selected: usize,
     scroll: usize,
+    pending_accept: bool,
     files: Option<FileSearchView>,
     history: Option<HistorySearchView>,
 }
@@ -113,6 +114,7 @@ impl App {
             query_cursor: 0,
             selected: 0,
             scroll: 0,
+            pending_accept: false,
             files: None,
             history: None,
         };
@@ -134,6 +136,7 @@ impl App {
             query,
             selected: 0,
             scroll: 0,
+            pending_accept: false,
             files: None,
             history: None,
         };
@@ -161,18 +164,51 @@ impl App {
         Ok(())
     }
 
-    fn selected_output(&self) -> Option<String> {
-        match self.mode {
-            PickerMode::Files => self
-                .files
-                .as_ref()
-                .and_then(|view| view.matches.get(self.selected))
-                .map(|item| item.relative_path.clone()),
-            PickerMode::History => self
+    fn indexing(&self) -> bool {
+        self.files.as_ref().is_some_and(|view| view.indexing)
+    }
+
+    fn poll_files(&mut self) -> Result<bool> {
+        let (PickerEngine::Files(engine), Some(view)) = (&mut self.engine, &self.files) else {
+            return Ok(false);
+        };
+        if !engine.poll(view)? {
+            return Ok(false);
+        }
+
+        let fresh = engine.search(&self.query)?;
+        (self.selected, self.pending_accept) = refreshed_selection(
+            view.matches.get(self.selected),
+            &fresh.matches,
+            self.pending_accept,
+        );
+        self.files = Some(fresh);
+        Ok(true)
+    }
+
+    fn accept(&mut self) -> Result<Option<String>> {
+        self.pending_accept = self.indexing();
+        if self.pending_accept {
+            return Ok(None);
+        }
+        match &self.engine {
+            PickerEngine::Files(engine) => {
+                let Some(item) = self
+                    .files
+                    .as_ref()
+                    .and_then(|v| v.matches.get(self.selected))
+                else {
+                    return Ok(None);
+                };
+                Ok(engine
+                    .confirm(item, &self.query)?
+                    .then(|| item.relative_path.clone()))
+            }
+            PickerEngine::History(_) => Ok(self
                 .history
                 .as_ref()
-                .and_then(|view| view.matches.get(self.selected))
-                .map(|item| item.command.clone()),
+                .and_then(|v| v.matches.get(self.selected))
+                .map(|item| item.command.clone())),
         }
     }
 
@@ -306,6 +342,21 @@ impl App {
         let start = self.query_byte_index();
         self.query.replace_range(start..end, "");
         self.reset_after_query_edit()
+    }
+}
+
+// A scan may reorder results. Never transfer Enter to a different file at the old row.
+fn refreshed_selection(
+    previous: Option<&FileMatch>,
+    matches: &[FileMatch],
+    pending: bool,
+) -> (usize, bool) {
+    let Some(previous) = previous else {
+        return (0, pending);
+    };
+    match matches.iter().position(|item| item.path == previous.path) {
+        Some(index) => (index, pending),
+        None => (0, false),
     }
 }
 
@@ -774,19 +825,23 @@ fn render(app: &mut App, ui: &mut TerminalUi) -> Result<()> {
                 &prompt_line(&app.query, app.query_cursor),
             )?;
 
-            let left_plain = format!(
-                "{} ({} loaded)",
-                selected_label(app.selected, view.total_matched),
-                view.loaded
-            );
-            let right_plain = truncate(
-                &view.root_display,
-                content_width as usize - left_plain.chars().count() - 1,
-            );
-            let gap = max(
-                1,
-                content_width as usize - left_plain.chars().count() - right_plain.chars().count(),
-            );
+            let left_plain = if view.indexing && view.loaded == 0 {
+                "Indexing…".to_string()
+            } else {
+                let status = if view.indexing {
+                    "cached, refreshing…"
+                } else {
+                    "loaded"
+                };
+                format!(
+                    "{} ({} {status})",
+                    selected_label(app.selected, view.total_matched),
+                    view.loaded
+                )
+            };
+            let remaining = (content_width as usize).saturating_sub(left_plain.chars().count());
+            let right_plain = truncate(&view.root_display, remaining.saturating_sub(1));
+            let gap = remaining.saturating_sub(right_plain.chars().count());
             let header = format!(
                 "{BOLD}{left_plain}{RESET}{}{GRAY}{right_plain}{RESET}",
                 " ".repeat(gap)
@@ -865,12 +920,13 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Result<Option<String>> {
     }
 
     let reverse_history = matches!(app.mode, PickerMode::History);
+    app.pending_accept = false;
 
     match key {
         KeyEvent {
             code: KeyCode::Enter,
             ..
-        } => return Ok(app.selected_output()),
+        } => return app.accept(),
         KeyEvent {
             code: KeyCode::Esc, ..
         } => bail!("cancelled"),
@@ -1122,24 +1178,34 @@ fn run(app: &mut App) -> Result<Option<String>> {
     ui.anchor_col = col;
 
     let result = (|| -> Result<Option<String>> {
+        app.poll_files()?;
         render(app, &mut ui)?;
 
         loop {
-            if !event::poll(Duration::from_millis(100))? {
-                continue;
-            }
-
-            match event::read()? {
-                Event::Key(key) => {
-                    if let Some(output) = handle_key(app, key)? {
-                        return Ok(Some(output));
+            let timeout = Duration::from_millis(if app.indexing() { 12 } else { 100 });
+            let mut redraw = false;
+            if event::poll(timeout)? {
+                match event::read()? {
+                    Event::Key(key) => {
+                        if let Some(output) = handle_key(app, key)? {
+                            return Ok(Some(output));
+                        }
+                        redraw = true;
                     }
-                    render(app, &mut ui)?;
+                    Event::Resize(_, _) => redraw = true,
+                    _ => {}
                 }
-                Event::Resize(_, _) => {
-                    render(app, &mut ui)?;
+            }
+            if app.poll_files()? {
+                if app.pending_accept
+                    && let Some(output) = app.accept()?
+                {
+                    return Ok(Some(output));
                 }
-                _ => {}
+                redraw = true;
+            }
+            if redraw {
+                render(app, &mut ui)?;
             }
         }
     })();
@@ -1255,5 +1321,29 @@ fn main() -> Result<()> {
             }
         }
         None => run_grep(cli),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pending_enter_follows_the_path_or_cancels_when_it_disappears() {
+        let file = |name: &str| FileMatch {
+            path: name.into(),
+            relative_path: name.into(),
+            file_name: name.into(),
+            git: GitKind::Clean,
+            badge: None,
+        };
+        let cached = file("old");
+        let fresh = [file("new"), file("old")];
+        assert_eq!(refreshed_selection(Some(&cached), &fresh, true), (1, true));
+        assert_eq!(
+            refreshed_selection(Some(&cached), &fresh[..1], true),
+            (0, false)
+        );
+        assert_eq!(refreshed_selection(None, &fresh, true), (0, true));
     }
 }

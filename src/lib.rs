@@ -1,7 +1,10 @@
 use std::cmp::min;
 use std::fmt::Write as _;
-use std::fs::read_to_string;
+use std::fs::{self, read_to_string};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -10,7 +13,7 @@ use fff::frecency::FrecencyTracker;
 use fff::grep::{GrepMode, GrepSearchOptions, parse_grep_query};
 use fff::query_tracker::QueryTracker;
 use fff::shared::{SharedFilePicker, SharedFrecency, SharedQueryTracker};
-use fff::{FuzzyQuery, PaginationArgs, QueryParser};
+use fff::{FuzzyQuery, LayerSnapshot, PaginationArgs, QueryParser, WatchOptions};
 use git2::Status;
 use neo_frizbee::{Config as FrizbeeConfig, MatchIndices, Scoring};
 use sha1::{Digest, Sha1};
@@ -57,6 +60,7 @@ pub struct FileSearchView {
     pub total_matched: usize,
     pub loaded: usize,
     pub root_display: String,
+    pub indexing: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -300,77 +304,86 @@ pub struct FileSearchEngine {
     base_path: PathBuf,
     root_display: String,
     picker: SharedFilePicker,
+    frecency: SharedFrecency,
     query_tracker: SharedQueryTracker,
+    preview: Option<Box<FilePicker>>,
+    snapshot_path: Option<PathBuf>,
+    writer: Option<JoinHandle<()>>,
+    changes: Option<Arc<AtomicBool>>,
+    git_ready: bool,
 }
 
 impl FileSearchEngine {
     pub fn new(base_path: impl AsRef<Path>) -> Result<Self> {
-        let base_path = base_path.as_ref().to_path_buf();
-        let base_path_str = base_path.display().to_string();
-        let cache_dir = cache_dir();
-        let runtime = runtime_dir();
-        let data_dir = runtime.join("data");
-        std::fs::create_dir_all(&cache_dir)?;
-        std::fs::create_dir_all(&data_dir)?;
+        Self::open(
+            base_path.as_ref(),
+            &cache_dir(),
+            &runtime_dir().join("data"),
+        )
+    }
 
-        let mut hasher = Sha1::new();
-        hasher.update(base_path_str.as_bytes());
-        let mut key = String::with_capacity(40);
-        for byte in hasher.finalize() {
-            write!(&mut key, "{byte:02x}").expect("writing to String cannot fail");
+    fn open(root: &Path, cache_dir: &Path, data_dir: &Path) -> Result<Self> {
+        let base_path = fff::path_utils::canonicalize(root)
+            .with_context(|| format!("failed to resolve {}", root.display()))?;
+        anyhow::ensure!(base_path.is_dir(), "{} is not a directory", root.display());
+        let base_path_str = base_path.display().to_string();
+        let mut digest = String::with_capacity(40);
+        for byte in Sha1::digest(base_path_str.as_bytes()) {
+            write!(&mut digest, "{byte:02x}").expect("writing to String cannot fail");
         }
-        let key = &key[..12];
+        let key = &digest[..12];
+        let snapshot_path = cache_dir.join(format!("{digest}.fff"));
 
         let picker = SharedFilePicker::default();
         let frecency = SharedFrecency::default();
         let query_tracker = SharedQueryTracker::default();
 
-        let frecency_db_path = cache_dir.join(format!("{key}-frecency.mdb"));
-        if let Some(parent) = frecency_db_path.parent() {
-            std::fs::create_dir_all(parent)?;
+        // A missing or unwritable cache must not prevent a live search.
+        if fs::create_dir_all(cache_dir).is_ok()
+            && let Ok(db) = FrecencyTracker::open(cache_dir.join(format!("{key}-frecency.mdb")))
+        {
+            frecency.init(db)?;
         }
-        let tracker = FrecencyTracker::open(&frecency_db_path).with_context(|| {
-            format!(
-                "failed to init frecency db at {}",
-                frecency_db_path.display()
-            )
-        })?;
-        frecency.init(tracker)?;
-
-        let history_db_path = data_dir.join(format!("{key}-history.mdb"));
-        if let Some(parent) = history_db_path.parent() {
-            std::fs::create_dir_all(parent)?;
+        if fs::create_dir_all(data_dir).is_ok()
+            && let Ok(db) = QueryTracker::open(data_dir.join(format!("{key}-history.mdb")))
+        {
+            query_tracker.init(db)?;
         }
-        let query_db = QueryTracker::open(&history_db_path).with_context(|| {
-            format!(
-                "failed to init query tracker db at {}",
-                history_db_path.display()
-            )
-        })?;
-        query_tracker.init(query_db)?;
 
-        FilePicker::new_with_shared_state(
-            picker.clone(),
-            frecency,
-            FilePickerOptions {
-                base_path: base_path_str.clone(),
-                enable_mmap_cache: false,
-                enable_content_indexing: false,
-                mode: FFFMode::Neovim,
-                cache_budget: None,
-                watch: true,
-                follow_symlinks: false,
-                ..Default::default()
-            },
-        )?;
-
-        let _ = picker.wait_for_scan(Duration::from_millis(500));
+        let options = |watch| FilePickerOptions {
+            base_path: base_path_str.clone(),
+            mode: FFFMode::Neovim,
+            watch,
+            ..Default::default()
+        };
+        // Start a real scan on every launch. The saved base is only a preview:
+        // it has no watcher and may predate a checkout or ignore-rule change.
+        FilePicker::new_with_shared_state(picker.clone(), frecency.clone(), options(true))?;
+        let preview = if !picker.wait_for_scan(Duration::ZERO)
+            && snapshot_path.symlink_metadata().is_ok_and(|m| m.is_file())
+            && let Ok(snapshot) = LayerSnapshot::load(&snapshot_path)
+            && !picker.wait_for_scan(Duration::ZERO)
+        {
+            let mut cached = FilePicker::new(options(false))?;
+            cached
+                .import_base(snapshot, frecency.read()?.as_ref())
+                .ok()
+                .map(|_| Box::new(cached))
+        } else {
+            None
+        };
 
         Ok(Self {
             base_path,
-            root_display: base_path_str,
+            root_display: root.display().to_string(),
             picker,
+            frecency,
             query_tracker,
+            preview,
+            snapshot_path: Some(snapshot_path),
+            writer: None,
+            changes: None,
+            git_ready: true,
         })
     }
 
@@ -378,11 +391,87 @@ impl FileSearchEngine {
         &self.root_display
     }
 
+    fn save_snapshot(&mut self, path: PathBuf) {
+        let live = self.picker.clone();
+        self.writer = thread::Builder::new()
+            .spawn(move || {
+                // Release the picker lock before the atomic write.
+                let snapshot = live.read().ok().and_then(|guard| {
+                    guard
+                        .as_ref()
+                        .filter(|p| !p.is_scan_active())?
+                        .export_layer(0)
+                });
+                if let Some(snapshot) = snapshot {
+                    let _ = snapshot.save(path);
+                }
+            })
+            .ok();
+    }
+
+    /// Check for changes without re-running the fuzzy search on every idle tick.
+    pub fn poll(&mut self, view: &FileSearchView) -> Result<bool> {
+        let indexing = !self.picker.wait_for_scan(Duration::ZERO);
+        if !indexing && let Some(path) = self.snapshot_path.take() {
+            self.preview = None;
+            self.save_snapshot(path);
+        }
+
+        if self.changes.is_none() && self.picker.wait_for_watcher(Duration::ZERO) {
+            let changes = Arc::new(AtomicBool::new(true));
+            let flag = changes.clone();
+            self.picker
+                .watch("", WatchOptions::default(), move |_, _| {
+                    flag.store(true, Ordering::Relaxed);
+                })?;
+            self.changes = Some(changes);
+        }
+        let changed = self
+            .changes
+            .as_ref()
+            .is_some_and(|c| c.swap(false, Ordering::Relaxed));
+        let git_ready = self.picker.wait_for_git_status(Duration::ZERO);
+        let git_updated = git_ready && !self.git_ready;
+        self.git_ready = git_ready;
+        Ok(indexing != view.indexing || changed || git_updated)
+    }
+
+    /// Accept only a live file, and learn from accepted selections alone.
+    pub fn confirm(&self, item: &FileMatch, query: &str) -> Result<bool> {
+        {
+            let guard = self.picker.read()?;
+            let live = guard.as_ref().context("file picker is not initialized")?;
+            if live.is_scan_active()
+                || live
+                    .get_file_by_path(&item.path)
+                    .is_none_or(|f| f.is_deleted())
+                || !item.path.is_file()
+            {
+                return Ok(false);
+            }
+        }
+        if let Some(db) = self.frecency.read()?.as_ref() {
+            let _ = db.track_access(&item.path);
+        }
+        if !query.is_empty()
+            && let Some(db) = self.query_tracker.write()?.as_mut()
+        {
+            let _ = db.track_query_completion(query, &self.base_path, &item.path);
+        }
+        Ok(true)
+    }
+
     pub fn search(&self, query: &str) -> Result<FileSearchView> {
         let picker_guard = self.picker.read()?;
         let picker = picker_guard
             .as_ref()
             .context("file picker is not initialized")?;
+        let indexing = picker.is_scan_active();
+        let picker = if indexing {
+            self.preview.as_deref().unwrap_or(picker)
+        } else {
+            picker
+        };
         let tracker_guard = self.query_tracker.read()?;
         let query_tracker = tracker_guard.as_ref();
         let parser = QueryParser::default();
@@ -424,7 +513,16 @@ impl FileSearchEngine {
             matches,
             total_matched: result.total_matched,
             root_display: self.root_display.clone(),
+            indexing,
         })
+    }
+}
+
+impl Drop for FileSearchEngine {
+    fn drop(&mut self) {
+        if let Some(writer) = self.writer.take() {
+            let _ = writer.join();
+        }
     }
 }
 
@@ -599,7 +697,7 @@ fn history_match_from_frizbee(mut item: MatchIndices) -> HistoryFuzzyMatch {
 }
 
 pub fn grep_cli_search(options: &GrepCliOptions) -> Result<GrepCliResult> {
-    let canonical_path = std::fs::canonicalize(&options.base_path).with_context(|| {
+    let canonical_path = fff::path_utils::canonicalize(&options.base_path).with_context(|| {
         format!(
             "failed to resolve search path {}",
             options.base_path.display()
@@ -607,14 +705,12 @@ pub fn grep_cli_search(options: &GrepCliOptions) -> Result<GrepCliResult> {
     })?;
     let metadata = std::fs::metadata(&canonical_path)
         .with_context(|| format!("failed to stat search path {}", canonical_path.display()))?;
-    let (base_path, target_file) = if metadata.is_file() {
-        let parent = canonical_path
+    let base_path = if metadata.is_file() {
+        canonical_path
             .parent()
             .context("search file has no parent directory")?
-            .to_path_buf();
-        (parent, Some(canonical_path))
     } else {
-        (canonical_path, None)
+        &canonical_path
     };
 
     let parsed = parse_grep_query(&options.query);
@@ -633,7 +729,14 @@ pub fn grep_cli_search(options: &GrepCliOptions) -> Result<GrepCliResult> {
         follow_symlinks: false,
         ..Default::default()
     })?;
-    picker.collect_files()?;
+    // Apply the page limit to the requested file, never to its siblings.
+    if metadata.is_file() {
+        picker
+            .add_new_file(&canonical_path)
+            .with_context(|| format!("failed to index {}", canonical_path.display()))?;
+    } else {
+        picker.collect_files()?;
+    }
     let result = picker.grep(
         &parsed,
         &GrepSearchOptions {
@@ -651,11 +754,6 @@ pub fn grep_cli_search(options: &GrepCliOptions) -> Result<GrepCliResult> {
     let matches = result
         .matches
         .into_iter()
-        .filter(|item| {
-            target_file.as_ref().is_none_or(|target| {
-                result.files[item.file_index].absolute_path(&picker, &base_path) == *target
-            })
-        })
         .map(|item| {
             let path = result.files[item.file_index].relative_path(&picker);
             GrepCliMatch {
@@ -674,17 +772,11 @@ pub fn grep_cli_search(options: &GrepCliOptions) -> Result<GrepCliResult> {
         })
         .collect::<Vec<_>>();
 
-    let files_with_matches = matches
-        .iter()
-        .map(|item| item.path.as_str())
-        .collect::<std::collections::HashSet<_>>()
-        .len();
-
     Ok(GrepCliResult {
         matches,
         total_files: result.total_files,
         total_files_searched: result.total_files_searched,
-        files_with_matches,
+        files_with_matches: result.files_with_matches,
     })
 }
 
@@ -872,10 +964,129 @@ mod tests {
     }
 
     #[test]
+    fn fresh_scan_replaces_stale_and_corrupt_snapshots() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("project");
+        fs::create_dir(&root)?;
+        let open =
+            || FileSearchEngine::open(&root, &tmp.path().join("cache"), &tmp.path().join("data"));
+        let scan = |engine: &mut FileSearchEngine| -> Result<FileSearchView> {
+            let first = engine.search("")?;
+            assert!(engine.picker.wait_for_scan(Duration::from_secs(10)));
+            let changed = engine.poll(&first)?;
+            assert!(!first.indexing || changed);
+            let view = engine.search("")?;
+            assert!(!view.indexing);
+            Ok(view)
+        };
+
+        fs::write(root.join("old.txt"), "old")?;
+        fs::write(root.join("hidden.txt"), "hidden")?;
+        let mut engine = open()?;
+        let path = engine.snapshot_path.clone().unwrap();
+        let old = scan(&mut engine)?;
+        assert_eq!(old.total_matched, 2);
+        drop(engine);
+        assert_eq!(LayerSnapshot::load(&path)?.file_count(), 2);
+
+        fs::rename(root.join("old.txt"), root.join("new.txt"))?;
+        fs::write(root.join(".ignore"), "hidden.txt\n")?;
+        let mut engine = open()?;
+        let fresh = scan(&mut engine)?;
+        for stale in &old.matches {
+            assert!(!engine.confirm(stale, "stale")?);
+            assert!(!fresh.matches.iter().any(|item| item.path == stale.path));
+        }
+        assert!(
+            fresh
+                .matches
+                .iter()
+                .any(|item| item.relative_path == "new.txt")
+        );
+        drop(engine);
+        let saved = LayerSnapshot::load(&path)?;
+        assert!(saved.relative_paths().any(|name| name == "new.txt"));
+        assert!(!saved.relative_paths().any(|name| name == "hidden.txt"));
+
+        fs::write(&path, "corrupt")?;
+        let mut engine = open()?;
+        assert!(engine.preview.is_none());
+        scan(&mut engine)?;
+        drop(engine);
+        assert!(
+            LayerSnapshot::load(path)?
+                .relative_paths()
+                .any(|name| name == "new.txt")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn only_confirmed_live_files_update_ranking() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("project");
+        fs::create_dir(&root)?;
+        fs::write(root.join("entry.txt"), "file")?;
+        let engine =
+            FileSearchEngine::open(&root, &tmp.path().join("cache"), &tmp.path().join("data"))?;
+        assert!(engine.picker.wait_for_scan(Duration::from_secs(10)));
+        let view = engine.search("entry")?;
+        let item = &view.matches[0];
+        assert!(engine.confirm(item, "entry")?);
+        fs::remove_file(&item.path)?;
+        assert!(!engine.confirm(item, "missing")?);
+        let freq = engine.frecency.read()?;
+        assert_eq!(freq.as_ref().unwrap().access_count(&item.path)?, 1);
+        let tracker = engine.query_tracker.read()?;
+        let last = tracker
+            .as_ref()
+            .unwrap()
+            .get_historical_query(&engine.base_path, 0)?;
+        assert_eq!(last.as_deref(), Some("entry"));
+        Ok(())
+    }
+
+    #[test]
     fn grep_mode_prefers_fuzzy_over_fixed_strings() {
         assert_eq!(grep_cli_mode(false, false), GrepCliMode::Regex);
         assert_eq!(grep_cli_mode(true, false), GrepCliMode::PlainText);
         assert_eq!(grep_cli_mode(true, true), GrepCliMode::Fuzzy);
+    }
+
+    #[test]
+    fn grep_single_file_applies_limits_only_to_the_requested_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let names = ["a.txt", "b.txt", "c.txt"];
+        for name in names {
+            std::fs::write(
+                dir.path().join(name),
+                "before\nfirst needle\nafter\nsecond needle\n",
+            )
+            .unwrap();
+        }
+        for name in names {
+            let result = grep_cli_search(&GrepCliOptions {
+                base_path: dir.path().join(name),
+                query: "needle".into(),
+                mode: GrepCliMode::Regex,
+                smart_case: true,
+                before_context: 1,
+                after_context: 1,
+                max_file_size: 1024,
+                max_matches_per_file: 1,
+                page_limit: 1,
+            })
+            .unwrap();
+            assert_eq!(result.total_files, 1);
+            assert_eq!(result.total_files_searched, 1);
+            assert_eq!(result.files_with_matches, 1);
+            assert_eq!(result.matches.len(), 1);
+            let item = &result.matches[0];
+            assert_eq!(item.path, name);
+            assert_eq!((item.line_number, item.col), (2, 6));
+            assert_eq!(item.context_before, ["before"]);
+            assert_eq!(item.context_after, ["after"]);
+        }
     }
 
     #[test]
