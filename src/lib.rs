@@ -13,7 +13,7 @@ use fff::frecency::FrecencyTracker;
 use fff::grep::{GrepMode, GrepSearchOptions, parse_grep_query};
 use fff::query_tracker::QueryTracker;
 use fff::shared::{SharedFilePicker, SharedFrecency, SharedQueryTracker};
-use fff::{FuzzyQuery, LayerSnapshot, PaginationArgs, QueryParser, WatchOptions};
+use fff::{FuzzyQuery, LayerSnapshot, PaginationArgs, QueryParser, RescanReason, WatchOptions};
 use git2::Status;
 use neo_frizbee::{Config as FrizbeeConfig, MatchIndices, Scoring};
 use sha1::{Digest, Sha1};
@@ -310,6 +310,7 @@ pub struct FileSearchEngine {
     snapshot_path: Option<PathBuf>,
     writer: Option<JoinHandle<()>>,
     changes: Option<Arc<AtomicBool>>,
+    retried_ignores: usize,
     git_ready: bool,
 }
 
@@ -383,6 +384,7 @@ impl FileSearchEngine {
             snapshot_path: Some(snapshot_path),
             writer: None,
             changes: None,
+            retried_ignores: 0,
             git_ready: true,
         })
     }
@@ -409,8 +411,22 @@ impl FileSearchEngine {
             .ok();
     }
 
+    fn throttled_ignores(&self) -> usize {
+        self.picker
+            .rescan_stats()
+            .count_throttled(RescanReason::IgnoreFileChanged)
+    }
+
     /// Check for changes without re-running the fuzzy search on every idle tick.
     pub fn poll(&mut self, view: &FileSearchView) -> Result<bool> {
+        // FFF throttles consecutive watcher rescans. An incremental update of
+        // the ignore file alone leaves the rest of the tree under the old rules.
+        let throttled = self.throttled_ignores();
+        let retry = throttled != self.retried_ignores;
+        if retry {
+            self.picker.trigger_full_rescan_async(&self.frecency)?;
+            self.retried_ignores = throttled;
+        }
         let indexing = !self.picker.wait_for_scan(Duration::ZERO);
         if !indexing && let Some(path) = self.snapshot_path.take() {
             self.preview = None;
@@ -433,7 +449,7 @@ impl FileSearchEngine {
         let git_ready = self.picker.wait_for_git_status(Duration::ZERO);
         let git_updated = git_ready && !self.git_ready;
         self.git_ready = git_ready;
-        Ok(indexing != view.indexing || changed || git_updated)
+        Ok(indexing != view.indexing || changed || git_updated || retry)
     }
 
     /// Accept only a live file, and learn from accepted selections alone.
@@ -442,6 +458,7 @@ impl FileSearchEngine {
             let guard = self.picker.read()?;
             let live = guard.as_ref().context("file picker is not initialized")?;
             if live.is_scan_active()
+                || self.throttled_ignores() != self.retried_ignores
                 || live
                     .get_file_by_path(&item.path)
                     .is_none_or(|f| f.is_deleted())
@@ -731,9 +748,20 @@ pub fn grep_cli_search(options: &GrepCliOptions) -> Result<GrepCliResult> {
     })?;
     // Apply the page limit to the requested file, never to its siblings.
     if metadata.is_file() {
-        picker
+        let file = picker
             .add_new_file(&canonical_path)
             .with_context(|| format!("failed to index {}", canonical_path.display()))?;
+        // add_new_file also sniffs the contents for NULs. Use the same binary
+        // classification as a directory walk so a named file keeps its matches.
+        if file.is_binary() {
+            let (walked, _) = fff::types::FileItem::new_from_walk(
+                &canonical_path,
+                base_path,
+                None,
+                Some(&metadata),
+            );
+            file.set_binary(walked.is_binary());
+        }
     } else {
         picker.collect_files()?;
     }
@@ -1022,6 +1050,34 @@ mod tests {
     }
 
     #[test]
+    fn picker_refreshes_after_consecutive_ignore_changes() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("project");
+        fs::create_dir(&root)?;
+        fs::write(root.join("entry.txt"), "file")?;
+        let mut engine =
+            FileSearchEngine::open(&root, &tmp.path().join("cache"), &tmp.path().join("data"))?;
+        let timeout = Duration::from_secs(10);
+        assert!(engine.picker.wait_for_scan(timeout));
+        assert!(engine.picker.wait_for_watcher(timeout));
+        let mut view = engine.search("entry")?;
+        engine.poll(&view)?;
+        assert_eq!(view.total_matched, 1);
+        for (rule, expected) in [("entry.txt\n", 0), ("other.txt\n", 1)] {
+            fs::write(root.join(".ignore"), rule)?;
+            let deadline = std::time::Instant::now() + timeout;
+            while view.indexing || view.total_matched != expected {
+                assert!(std::time::Instant::now() < deadline, "stale rule: {rule}");
+                thread::sleep(Duration::from_millis(20));
+                if engine.poll(&view)? {
+                    view = engine.search("entry")?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn only_confirmed_live_files_update_ranking() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let root = tmp.path().join("project");
@@ -1087,6 +1143,31 @@ mod tests {
             assert_eq!(item.context_before, ["before"]);
             assert_eq!(item.context_after, ["after"]);
         }
+    }
+
+    #[test]
+    fn grep_single_file_preserves_directory_binary_classification() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        for name in ["records.txt", "image.png"] {
+            let file = dir.path().join(name);
+            fs::write(&file, b"one\0needle\0three")?;
+            let mut options = GrepCliOptions {
+                base_path: dir.path().into(),
+                query: "needle".into(),
+                mode: GrepCliMode::PlainText,
+                smart_case: true,
+                before_context: 0,
+                after_context: 0,
+                max_file_size: 1024,
+                max_matches_per_file: 10,
+                page_limit: 10,
+            };
+            let walked = grep_cli_search(&options)?;
+            options.base_path = file.clone();
+            assert_eq!(grep_cli_search(&options)?.matches, walked.matches);
+            fs::remove_file(file)?;
+        }
+        Ok(())
     }
 
     #[test]

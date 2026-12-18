@@ -54,8 +54,8 @@
 
               cargo_toml.write_text(
                   re.sub(
-                      r'^fff = \{ package = "fff-search", git = "https://github.com/dmtrKovalenko/fff\.nvim", (?:branch|rev) = "[^"]+", features = \["zlob"\] \}$',
-                      'fff = { package = "fff-search", path = ".nix-fff/crates/fff-core", features = ["zlob"] }',
+                      r'^fff = \{ package = "fff-search", git = "https://github.com/dmtrKovalenko/fff\.nvim", (?:branch|rev) = "[^"]+"',
+                      'fff = { package = "fff-search", path = ".nix-fff/crates/fff-core"',
                       re.sub(
                           r'^fff-query-parser = \{ git = "https://github.com/dmtrKovalenko/fff\.nvim", package = "fff-query-parser", (?:branch|rev) = "[^"]+" \}$',
                           'fff-query-parser = { package = "fff-query-parser", path = ".nix-fff/crates/fff-query-parser" }',
