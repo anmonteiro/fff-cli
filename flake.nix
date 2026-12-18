@@ -22,10 +22,27 @@
     let
       systems = [
         "x86_64-linux"
+        "aarch64-linux"
         "aarch64-darwin"
         "x86_64-darwin"
       ];
-      forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
+      # Nixpkgs 26.11 dropped x86_64-darwin, so nix-overlays no longer has
+      # legacyPackages for it. Keep the name above and skip systems that cannot evaluate.
+      supportedSystems = builtins.filter (system: nixpkgs.legacyPackages ? ${system}) systems;
+      forAllSystems = f: nixpkgs.lib.genAttrs supportedSystems (system: f nixpkgs.legacyPackages.${system});
+
+      # Drop fff.nvim git sources so Cargo uses the vendored checkout in .nix-fff.
+      # Done in Nix, not in the source derivation, so foreign-system drvPaths can be
+      # instantiated without building that derivation (importCargoLock reads the lock at eval time).
+      fffCliLock =
+        let
+          lines = nixpkgs.lib.splitString "\n" (builtins.readFile ./Cargo.lock);
+          kept = builtins.filter (
+            line:
+            !(nixpkgs.lib.hasPrefix ''source = "git+https://github.com/dmtrKovalenko/fff.nvim'' line)
+          ) lines;
+        in
+        nixpkgs.lib.concatStringsSep "\n" kept;
     in
     {
       sources = {
@@ -44,13 +61,12 @@
               cp -R ${fff.outPath} "$out/.nix-fff"
               chmod -R +w "$out/.nix-fff"
 
-              python - "$out/Cargo.toml" "$out/Cargo.lock" <<'PY'
+              python - "$out/Cargo.toml" <<'PY'
               from pathlib import Path
               import re
               import sys
 
               cargo_toml = Path(sys.argv[1])
-              cargo_lock = Path(sys.argv[2])
 
               cargo_toml.write_text(
                   re.sub(
@@ -65,16 +81,8 @@
                       flags=re.MULTILINE,
                   )
               )
-
-              cargo_lock.write_text(
-                  re.sub(
-                      r'^source = "git\+https://github.com/dmtrKovalenko/fff\.nvim(?:\?(?:branch|rev)=[^"#]+)?#[^"]+"\n',
-                      "",
-                      cargo_lock.read_text(),
-                      flags=re.MULTILINE,
-                  )
-              )
               PY
+              cp ${builtins.toFile "Cargo.lock" fffCliLock} "$out/Cargo.lock"
             '';
           in
           pkgs.rustPlatform.buildRustPackage {
@@ -82,7 +90,7 @@
             version = "0.1.0";
             src = nixSrc;
             cargoLock = {
-              lockFile = nixSrc + "/Cargo.lock";
+              lockFileContents = fffCliLock;
             };
 
             nativeBuildInputs = with pkgs; [
