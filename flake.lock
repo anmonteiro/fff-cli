@@ -24,11 +24,11 @@
         "zig-overlay": "zig-overlay"
       },
       "locked": {
-        "lastModified": 1797308186,
-        "narHash": "sha256-DPC7Ou+GlRE2wndMFRezV/u3Hh5LfbGzaqY0wlJplw4=",
+        "lastModified": 1798582367,
+        "narHash": "sha256-Tr+gilBqgOXzh54YUcU2CGDFI0EOPR7yyrEYA1oHUmQ=",
         "owner": "dmtrKovalenko",
         "repo": "fff.nvim",
-        "rev": "3a8d621eaaa938c72724d9b9c280cf9bbb749c0b",
+        "rev": "99e1ac5934fc1557d32e106a6018d738b70d8316",
         "type": "github"
       },
       "original": {

@@ -518,7 +518,7 @@ dependencies = [
 [[package]]
 name = "fff-grep"
 version = "0.12.1"
-source = "git+https://github.com/dmtrKovalenko/fff.nvim?branch=main#3a8d621eaaa938c72724d9b9c280cf9bbb749c0b"
+source = "git+https://github.com/dmtrKovalenko/fff.nvim?branch=main#99e1ac5934fc1557d32e106a6018d738b70d8316"
 dependencies = [
  "bstr",
  "memchr",
@@ -527,7 +527,7 @@ dependencies = [
 [[package]]
 name = "fff-query-parser"
 version = "0.12.1"
-source = "git+https://github.com/dmtrKovalenko/fff.nvim?branch=main#3a8d621eaaa938c72724d9b9c280cf9bbb749c0b"
+source = "git+https://github.com/dmtrKovalenko/fff.nvim?branch=main#99e1ac5934fc1557d32e106a6018d738b70d8316"
 dependencies = [
  "zlob",
 ]
@@ -535,7 +535,7 @@ dependencies = [
 [[package]]
 name = "fff-search"
 version = "0.12.1"
-source = "git+https://github.com/dmtrKovalenko/fff.nvim?branch=main#3a8d621eaaa938c72724d9b9c280cf9bbb749c0b"
+source = "git+https://github.com/dmtrKovalenko/fff.nvim?branch=main#99e1ac5934fc1557d32e106a6018d738b70d8316"
 dependencies = [
  "ahash",
  "aho-corasick",
