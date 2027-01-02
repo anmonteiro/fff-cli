@@ -106,6 +106,38 @@ History mode will:
 - fuzzy-match the current query against commands
 - dedupe identical commands while preserving recency direction
 
+### Prompt shortcuts
+
+Both `fff files` and `fff history` use these shortcuts while the picker is open.
+Alt acts as Meta. On macOS, set Option to send Esc in your terminal if
+these shortcuts type special characters.
+
+| Keys | Action |
+| --- | --- |
+| `Ctrl+A` / `Ctrl+E` or Home / End | Move to the start / end of the prompt |
+| `Ctrl+B` / `Ctrl+F` or ← / → | Move back / forward one character |
+| `Alt+B` / `Alt+F` | Move back / forward one word |
+| `Ctrl+H` / `Ctrl+D` or Backspace / Delete | Delete the previous / next character |
+| `Ctrl+U` / `Ctrl+K` | Kill from the cursor to the start / end of the prompt |
+| `Ctrl+W` or `Alt+Backspace` | Kill the previous word |
+| `Alt+D` or `Alt+Delete` | Kill the next word |
+| `Ctrl+Y` | Insert the most recent kill at the cursor |
+| `Alt+Y` | Cycle through earlier kills immediately after `Ctrl+Y` or `Alt+Y` |
+| `Ctrl+T` / `Alt+T` | Swap adjacent characters / words |
+| `Alt+U` / `Alt+L` / `Alt+C` | Uppercase / lowercase / capitalize through the end of the word |
+| `Ctrl+_` or `Ctrl+/` | Undo the last edit |
+| `Ctrl+P` / `Ctrl+N` or ↑ / ↓ | Move up / down the results. `Ctrl+J` also moves down |
+| Enter | Accept the selection |
+| `Ctrl+G`, `Ctrl+C` or Esc | Cancel the picker |
+
+You can also hold Ctrl or Alt with ← / → to move by word, or with
+Backspace / Delete to kill a word. Words are separated by whitespace,
+so `src/main.rs` counts as one word.
+
+Consecutive kills combine in their original order. For example, press
+`Ctrl+W` twice, then `Ctrl+Y` to put both words back. Each picker keeps
+its own last 16 kills until it closes.
+
 ## Zsh setup
 
 If `fff` is on your `PATH`, this is enough to wire it into `Ctrl-T`, `Ctrl-R`, and `Ctrl-S`.

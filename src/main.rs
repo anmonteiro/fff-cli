@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use clap::{ArgAction, Parser, Subcommand};
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{self, Event, KeyEvent, KeyEventKind};
 use crossterm::terminal::{self, disable_raw_mode, enable_raw_mode};
 
 use fff_tui::{
@@ -16,6 +16,10 @@ use fff_tui::{
     grep_cli_mode, grep_cli_search, load_history_commands, move_selection_down, move_selection_up,
     selected_label, truncate, truncate_path,
 };
+
+mod prompt;
+
+use prompt::{Action, Prompt};
 
 const RESET: &str = "\x1b[0m";
 const BOLD: &str = "\x1b[1m";
@@ -78,8 +82,7 @@ enum PickerEngine {
 struct App {
     mode: PickerMode,
     engine: PickerEngine,
-    query: String,
-    query_cursor: usize,
+    prompt: Prompt,
     selected: usize,
     scroll: usize,
     pending_accept: bool,
@@ -110,8 +113,7 @@ impl App {
         let mut app = Self {
             mode: PickerMode::Files,
             engine: PickerEngine::Files(engine),
-            query: String::new(),
-            query_cursor: 0,
+            prompt: Prompt::default(),
             selected: 0,
             scroll: 0,
             pending_accept: false,
@@ -127,13 +129,15 @@ impl App {
         if !io::stdin().is_terminal() {
             io::stdin().read_to_end(&mut stdin_data)?;
         }
-        let commands = load_history_commands(&stdin_data, direction);
+        Self::with_history(query, load_history_commands(&stdin_data, direction))
+    }
+
+    fn with_history(query: String, commands: Vec<String>) -> Result<Self> {
         let engine = HistorySearchEngine::new(commands)?;
         let mut app = Self {
             mode: PickerMode::History,
             engine: PickerEngine::History(Box::new(engine)),
-            query_cursor: query.chars().count(),
-            query,
+            prompt: Prompt::new(query),
             selected: 0,
             scroll: 0,
             pending_accept: false,
@@ -154,10 +158,10 @@ impl App {
     fn refresh(&mut self) -> Result<()> {
         match &self.engine {
             PickerEngine::Files(engine) => {
-                self.files = Some(engine.search(&self.query)?);
+                self.files = Some(engine.search(self.prompt.text())?);
             }
             PickerEngine::History(engine) => {
-                self.history = Some(engine.search(&self.query)?);
+                self.history = Some(engine.search(self.prompt.text())?);
             }
         }
         self.selected = clamp_selected(self.selected, self.result_len());
@@ -176,7 +180,7 @@ impl App {
             return Ok(false);
         }
 
-        let fresh = engine.search(&self.query)?;
+        let fresh = engine.search(self.prompt.text())?;
         (self.selected, self.pending_accept) = refreshed_selection(
             view.matches.get(self.selected),
             &fresh.matches,
@@ -201,7 +205,7 @@ impl App {
                     return Ok(None);
                 };
                 Ok(engine
-                    .confirm(item, &self.query)?
+                    .confirm(item, self.prompt.text())?
                     .then(|| item.relative_path.clone()))
             }
             PickerEngine::History(_) => Ok(self
@@ -210,138 +214,6 @@ impl App {
                 .and_then(|v| v.matches.get(self.selected))
                 .map(|item| item.command.clone())),
         }
-    }
-
-    fn query_len_chars(&self) -> usize {
-        self.query.chars().count()
-    }
-
-    fn query_byte_index(&self) -> usize {
-        if self.query_cursor == 0 {
-            return 0;
-        }
-
-        self.query
-            .char_indices()
-            .nth(self.query_cursor)
-            .map(|(idx, _)| idx)
-            .unwrap_or(self.query.len())
-    }
-
-    fn reset_after_query_edit(&mut self) -> Result<()> {
-        self.selected = 0;
-        self.scroll = 0;
-        self.refresh()
-    }
-
-    fn insert_char(&mut self, ch: char) -> Result<()> {
-        let byte_idx = self.query_byte_index();
-        self.query.insert(byte_idx, ch);
-        self.query_cursor += 1;
-        self.reset_after_query_edit()
-    }
-
-    fn delete_backward(&mut self) -> Result<()> {
-        if self.query_cursor == 0 {
-            return Ok(());
-        }
-
-        let end = self.query_byte_index();
-        self.query_cursor -= 1;
-        let start = self.query_byte_index();
-        self.query.replace_range(start..end, "");
-        self.reset_after_query_edit()
-    }
-
-    fn delete_forward(&mut self) -> Result<()> {
-        if self.query_cursor >= self.query_len_chars() {
-            return Ok(());
-        }
-
-        let start = self.query_byte_index();
-        self.query_cursor += 1;
-        let end = self.query_byte_index();
-        self.query_cursor -= 1;
-        self.query.replace_range(start..end, "");
-        self.reset_after_query_edit()
-    }
-
-    fn kill_to_start(&mut self) -> Result<()> {
-        let end = self.query_byte_index();
-        self.query.replace_range(..end, "");
-        self.query_cursor = 0;
-        self.reset_after_query_edit()
-    }
-
-    fn move_cursor_left(&mut self) {
-        self.query_cursor = self.query_cursor.saturating_sub(1);
-    }
-
-    fn move_cursor_right(&mut self) {
-        self.query_cursor = (self.query_cursor + 1).min(self.query_len_chars());
-    }
-
-    fn move_cursor_home(&mut self) {
-        self.query_cursor = 0;
-    }
-
-    fn move_cursor_end(&mut self) {
-        self.query_cursor = self.query_len_chars();
-    }
-
-    fn move_cursor_word_left(&mut self) {
-        let chars: Vec<char> = self.query.chars().collect();
-        let mut cursor = self.query_cursor.min(chars.len());
-
-        while cursor > 0 && chars[cursor - 1].is_whitespace() {
-            cursor -= 1;
-        }
-        while cursor > 0 && !chars[cursor - 1].is_whitespace() {
-            cursor -= 1;
-        }
-
-        self.query_cursor = cursor;
-    }
-
-    fn move_cursor_word_right(&mut self) {
-        let chars: Vec<char> = self.query.chars().collect();
-        let mut cursor = self.query_cursor.min(chars.len());
-
-        while cursor < chars.len() && chars[cursor].is_whitespace() {
-            cursor += 1;
-        }
-        while cursor < chars.len() && !chars[cursor].is_whitespace() {
-            cursor += 1;
-        }
-
-        self.query_cursor = cursor;
-    }
-
-    fn kill_word_right(&mut self) -> Result<()> {
-        let start_char = self.query_cursor;
-        self.move_cursor_word_right();
-        if self.query_cursor == start_char {
-            return Ok(());
-        }
-
-        let end = self.query_byte_index();
-        self.query_cursor = start_char;
-        let start = self.query_byte_index();
-        self.query.replace_range(start..end, "");
-        self.reset_after_query_edit()
-    }
-
-    fn kill_word_left(&mut self) -> Result<()> {
-        let end = self.query_byte_index();
-        let end_char = self.query_cursor;
-        self.move_cursor_word_left();
-        if self.query_cursor == end_char {
-            return Ok(());
-        }
-
-        let start = self.query_byte_index();
-        self.query.replace_range(start..end, "");
-        self.reset_after_query_edit()
     }
 }
 
@@ -721,33 +593,18 @@ fn desired_height(mode: PickerMode, rows: u16) -> u16 {
     .min(rows.saturating_sub(1))
 }
 
-fn prompt_line(query: &str, cursor: usize) -> String {
-    let mut rendered = String::from(CYAN);
-    rendered.push('🪿');
-    rendered.push(' ');
-    rendered.push_str(RESET);
-
-    let mut chars = query.chars();
-    for _ in 0..cursor {
-        if let Some(ch) = chars.next() {
-            rendered.push(ch);
-        } else {
-            break;
-        }
-    }
-
+fn prompt_line(prompt: &Prompt) -> String {
+    let (before, after) = prompt.split_at_cursor();
+    let mut rendered = format!("{CYAN}🪿 {RESET}{before}");
+    let mut chars = after.chars();
     if let Some(ch) = chars.next() {
         rendered.push_str("\x1b[30m\x1b[47m");
         rendered.push(ch);
         rendered.push_str(RESET);
+        rendered.push_str(chars.as_str());
     } else {
         rendered.push_str(PROMPT_CURSOR);
     }
-
-    for ch in chars {
-        rendered.push(ch);
-    }
-
     rendered
 }
 
@@ -822,7 +679,7 @@ fn render(app: &mut App, ui: &mut TerminalUi) -> Result<()> {
                 prompt_row,
                 1,
                 content_width,
-                &prompt_line(&app.query, app.query_cursor),
+                &prompt_line(&app.prompt),
             )?;
 
             let left_plain = if view.indexing && view.loaded == 0 {
@@ -854,7 +711,7 @@ fn render(app: &mut App, ui: &mut TerminalUi) -> Result<()> {
                 if let Some(item) = view.matches.get(idx) {
                     let line = file_line(
                         item,
-                        &app.query,
+                        app.prompt.text(),
                         idx == app.selected,
                         content_width as usize,
                     );
@@ -895,7 +752,7 @@ fn render(app: &mut App, ui: &mut TerminalUi) -> Result<()> {
                 prompt_row,
                 1,
                 content_width,
-                &prompt_line(&app.query, app.query_cursor),
+                &prompt_line(&app.prompt),
             )?;
         }
     }
@@ -919,244 +776,26 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Result<Option<String>> {
         return Ok(None);
     }
 
-    let reverse_history = matches!(app.mode, PickerMode::History);
     app.pending_accept = false;
-
-    match key {
-        KeyEvent {
-            code: KeyCode::Enter,
-            ..
-        } => return app.accept(),
-        KeyEvent {
-            code: KeyCode::Esc, ..
-        } => bail!("cancelled"),
-        KeyEvent {
-            code: KeyCode::Char('c'),
-            modifiers,
-            ..
-        } if modifiers.contains(KeyModifiers::CONTROL) => bail!("cancelled"),
-        KeyEvent {
-            code: KeyCode::Char('\u{0001}'),
-            modifiers: KeyModifiers::NONE,
-            ..
-        } => app.move_cursor_home(),
-        KeyEvent {
-            code: KeyCode::Char('a'),
-            modifiers,
-            ..
-        } if modifiers.contains(KeyModifiers::CONTROL) => app.move_cursor_home(),
-        KeyEvent {
-            code: KeyCode::Char('\u{0002}'),
-            modifiers: KeyModifiers::NONE,
-            ..
-        }
-        | KeyEvent {
-            code: KeyCode::Char('b'),
-            modifiers: KeyModifiers::CONTROL,
-            ..
-        }
-        | KeyEvent {
-            code: KeyCode::Left,
-            modifiers: KeyModifiers::NONE,
-            ..
-        } => app.move_cursor_left(),
-        KeyEvent {
-            code: KeyCode::Char('\u{0004}'),
-            modifiers: KeyModifiers::NONE,
-            ..
-        }
-        | KeyEvent {
-            code: KeyCode::Char('d'),
-            modifiers: KeyModifiers::CONTROL,
-            ..
-        }
-        | KeyEvent {
-            code: KeyCode::Delete,
-            modifiers: KeyModifiers::NONE,
-            ..
-        } => app.delete_forward()?,
-        KeyEvent {
-            code: KeyCode::Char('\u{0005}'),
-            modifiers: KeyModifiers::NONE,
-            ..
-        } => app.move_cursor_end(),
-        KeyEvent {
-            code: KeyCode::Char('e'),
-            modifiers,
-            ..
-        } if modifiers.contains(KeyModifiers::CONTROL) => app.move_cursor_end(),
-        KeyEvent {
-            code: KeyCode::Char('\u{0006}'),
-            modifiers: KeyModifiers::NONE,
-            ..
-        }
-        | KeyEvent {
-            code: KeyCode::Char('f'),
-            modifiers: KeyModifiers::CONTROL,
-            ..
-        }
-        | KeyEvent {
-            code: KeyCode::Right,
-            modifiers: KeyModifiers::NONE,
-            ..
-        } => app.move_cursor_right(),
-        KeyEvent {
-            code: KeyCode::Char('\u{0008}'),
-            modifiers: KeyModifiers::NONE,
-            ..
-        }
-        | KeyEvent {
-            code: KeyCode::Char('h'),
-            modifiers: KeyModifiers::CONTROL,
-            ..
-        }
-        | KeyEvent {
-            code: KeyCode::Backspace,
-            modifiers: KeyModifiers::NONE,
-            ..
-        } => app.delete_backward()?,
-        KeyEvent {
-            code: KeyCode::Char('\u{000e}'),
-            modifiers: KeyModifiers::NONE,
-            ..
-        }
-        | KeyEvent {
-            code: KeyCode::Char('\u{000a}'),
-            modifiers: KeyModifiers::NONE,
-            ..
-        }
-        | KeyEvent {
-            code: KeyCode::Char('n'),
-            modifiers: KeyModifiers::CONTROL,
-            ..
-        }
-        | KeyEvent {
-            code: KeyCode::Char('j'),
-            modifiers: KeyModifiers::CONTROL,
-            ..
-        }
-        | KeyEvent {
-            code: KeyCode::Down,
-            ..
-        } => {
-            let wrap = matches!(app.mode, PickerMode::Files);
-            app.selected = if reverse_history {
-                move_selection_up(app.selected, app.result_len(), wrap)
-            } else {
-                move_selection_down(app.selected, app.result_len(), wrap)
+    match app.prompt.handle_key(key) {
+        Action::Accept => return app.accept(),
+        Action::Cancel => bail!("cancelled"),
+        action @ (Action::Up | Action::Down) => {
+            // History results are drawn upward from the prompt.
+            let wrap = app.mode == PickerMode::Files;
+            app.selected = match (app.mode, action) {
+                (PickerMode::Files, Action::Down) | (PickerMode::History, Action::Up) => {
+                    move_selection_down(app.selected, app.result_len(), wrap)
+                }
+                _ => move_selection_up(app.selected, app.result_len(), wrap),
             };
         }
-        KeyEvent {
-            code: KeyCode::Char('\u{0010}'),
-            modifiers: KeyModifiers::NONE,
-            ..
+        Action::Edited => {
+            app.selected = 0;
+            app.scroll = 0;
+            app.refresh()?;
         }
-        | KeyEvent {
-            code: KeyCode::Char('\u{000b}'),
-            modifiers: KeyModifiers::NONE,
-            ..
-        }
-        | KeyEvent {
-            code: KeyCode::Char('p'),
-            modifiers: KeyModifiers::CONTROL,
-            ..
-        }
-        | KeyEvent {
-            code: KeyCode::Char('k'),
-            modifiers: KeyModifiers::CONTROL,
-            ..
-        }
-        | KeyEvent {
-            code: KeyCode::Up, ..
-        } => {
-            let wrap = matches!(app.mode, PickerMode::Files);
-            app.selected = if reverse_history {
-                move_selection_down(app.selected, app.result_len(), wrap)
-            } else {
-                move_selection_up(app.selected, app.result_len(), wrap)
-            };
-        }
-        KeyEvent {
-            code: KeyCode::Char('\u{0015}'),
-            modifiers: KeyModifiers::NONE,
-            ..
-        }
-        | KeyEvent {
-            code: KeyCode::Char('u'),
-            modifiers: KeyModifiers::CONTROL,
-            ..
-        } => app.kill_to_start()?,
-        KeyEvent {
-            code: KeyCode::Char('\u{0017}'),
-            modifiers: KeyModifiers::NONE,
-            ..
-        } => app.kill_word_left()?,
-        KeyEvent {
-            code: KeyCode::Char('w'),
-            modifiers: KeyModifiers::CONTROL,
-            ..
-        } => app.kill_word_left()?,
-        KeyEvent {
-            code: KeyCode::Backspace,
-            modifiers,
-            ..
-        } if modifiers.contains(KeyModifiers::ALT) => app.kill_word_left()?,
-        KeyEvent {
-            code: KeyCode::Char('h'),
-            modifiers,
-            ..
-        } if modifiers == (KeyModifiers::CONTROL | KeyModifiers::ALT) => app.kill_word_left()?,
-        KeyEvent {
-            code: KeyCode::Delete,
-            modifiers,
-            ..
-        } if modifiers.contains(KeyModifiers::ALT) => app.kill_word_right()?,
-        KeyEvent {
-            code: KeyCode::Char('b'),
-            modifiers,
-            ..
-        } if modifiers.contains(KeyModifiers::ALT) => app.move_cursor_word_left(),
-        KeyEvent {
-            code: KeyCode::Left,
-            modifiers,
-            ..
-        } if modifiers.contains(KeyModifiers::ALT) || modifiers.contains(KeyModifiers::CONTROL) => {
-            app.move_cursor_word_left()
-        }
-        KeyEvent {
-            code: KeyCode::Char('d'),
-            modifiers,
-            ..
-        } if modifiers.contains(KeyModifiers::ALT) => app.kill_word_right()?,
-        KeyEvent {
-            code: KeyCode::Char('f'),
-            modifiers,
-            ..
-        } if modifiers.contains(KeyModifiers::ALT) => app.move_cursor_word_right(),
-        KeyEvent {
-            code: KeyCode::Right,
-            modifiers,
-            ..
-        } if modifiers.contains(KeyModifiers::ALT) || modifiers.contains(KeyModifiers::CONTROL) => {
-            app.move_cursor_word_right()
-        }
-        KeyEvent {
-            code: KeyCode::Home,
-            ..
-        } => app.move_cursor_home(),
-        KeyEvent {
-            code: KeyCode::End, ..
-        } => app.move_cursor_end(),
-        KeyEvent {
-            code: KeyCode::Char(ch),
-            modifiers,
-            ..
-        } if !modifiers.contains(KeyModifiers::CONTROL)
-            && !modifiers.contains(KeyModifiers::ALT) =>
-        {
-            app.insert_char(ch)?;
-        }
-        _ => {}
+        Action::Unchanged => {}
     }
 
     Ok(None)
@@ -1327,6 +966,28 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crossterm::event::{KeyCode, KeyModifiers};
+
+    #[test]
+    fn only_query_changes_reset_the_history_selection() -> Result<()> {
+        let mut app = App::with_history(
+            "git".into(),
+            vec!["git status".into(), "git diff".into(), "pwd".into()],
+        )?;
+        let ctrl = |ch| KeyEvent::new(KeyCode::Char(ch), KeyModifiers::CONTROL);
+        assert_eq!(app.result_len(), 2);
+        handle_key(&mut app, ctrl('p'))?;
+        app.scroll = 1;
+        handle_key(&mut app, ctrl('k'))?;
+        handle_key(&mut app, ctrl('a'))?;
+        assert_eq!((app.selected, app.scroll), (1, 1));
+        handle_key(&mut app, ctrl('k'))?;
+        assert_eq!((app.selected, app.scroll, app.result_len()), (0, 0, 3));
+        handle_key(&mut app, ctrl('y'))?;
+        assert_eq!(app.result_len(), 2);
+        assert_eq!(app.prompt.split_at_cursor(), ("git", ""));
+        Ok(())
+    }
 
     #[test]
     fn pending_enter_follows_the_path_or_cancels_when_it_disappears() {
